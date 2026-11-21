@@ -57,6 +57,21 @@ let customerRegistryCache: {
 
 type SchemeRateType = "CASH" | "GOLD_22K" | "GOLD_18K" | "SILVER";
 
+// Same allowed installment amounts as the assignment API.
+const ASSIGNMENT_AMOUNT_OPTIONS = [
+  500, 1000, 2000, 5000, 7000, 10000, 15000, 20000,
+  25000, 30000, 40000, 50000, 75000, 100000, 125000,
+  150000, 175000, 200000,
+] as const;
+
+const getDefaultAssignmentAmount = (scheme: any) => {
+  const masterAmount = Number(scheme?.monthlyAmount);
+  return ASSIGNMENT_AMOUNT_OPTIONS.includes(
+    masterAmount as (typeof ASSIGNMENT_AMOUNT_OPTIONS)[number]
+  ) ? masterAmount : 1000;
+};
+
+
 const normalizeRateType = (scheme: any): SchemeRateType => {
   const raw = String(scheme?.rateType ?? "").toUpperCase();
   if (raw === "GOLD_22K") return "GOLD_22K";
@@ -80,6 +95,209 @@ const getMissedInstallments = (customerScheme: any) => {
   return [...customerScheme.installments]
     .filter((item: any) => item.status === "MISSED")
     .sort((a: any, b: any) => Number(a.installmentNumber) - Number(b.installmentNumber));
+};
+
+
+type OfflinePaymentType = "CURRENT" | "MISSED";
+
+type SchemePaymentMethod =
+  | "CASH"
+  | "UPI"
+  | "DEBIT_CARD"
+  | "CREDIT_CARD";
+
+type PaymentSplitForm = {
+  method: SchemePaymentMethod;
+  label: string;
+  amount: string;
+  reference: string;
+  selected: boolean;
+};
+
+const createDefaultPaymentSplits = (
+  totalAmount = 0
+): PaymentSplitForm[] => [
+  {
+    method: "CASH",
+    label: "Cash",
+    amount:
+      totalAmount > 0
+        ? String(totalAmount)
+        : "",
+    reference: "",
+    selected: true,
+  },
+  {
+    method: "UPI",
+    label: "UPI",
+    amount: "",
+    reference: "",
+    selected: false,
+  },
+  {
+    method: "DEBIT_CARD",
+    label: "Debit Card",
+    amount: "",
+    reference: "",
+    selected: false,
+  },
+  {
+    method: "CREDIT_CARD",
+    label: "Credit Card",
+    amount: "",
+    reference: "",
+    selected: false,
+  },
+];
+
+const getIndiaDateParts = (
+  date = new Date()
+) => {
+  const formatter =
+    new Intl.DateTimeFormat(
+      "en-GB",
+      {
+        timeZone:
+          "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }
+    );
+
+  const parts =
+    formatter.formatToParts(
+      date
+    );
+
+  const getValue = (
+    type: string
+  ) =>
+    parts.find(
+      (part) =>
+        part.type === type
+    )?.value ?? "";
+
+  return {
+    year: Number(
+      getValue("year")
+    ),
+    month: Number(
+      getValue("month")
+    ),
+    day: Number(
+      getValue("day")
+    ),
+  };
+};
+
+const isSameIndiaMonth = (
+  first: Date,
+  second: Date
+) => {
+  const a =
+    getIndiaDateParts(first);
+
+  const b =
+    getIndiaDateParts(second);
+
+  return (
+    a.year === b.year &&
+    a.month === b.month
+  );
+};
+
+const isUninitializedZeroPaymentScheme = (customerScheme: any) => {
+  if (!customerScheme || customerScheme.isCompleted) return false;
+
+  return (
+    Number(customerScheme.installmentsPaid || 0) === 0 &&
+    Number(customerScheme.totalPaid || 0) === 0 &&
+    Number(customerScheme.installmentAmount || 0) === 0 &&
+    Number(customerScheme.remainingAmount || 0) === 0 &&
+    Number(customerScheme.accumulatedGrams || 0) === 0 &&
+    Array.isArray(customerScheme.installments) &&
+    customerScheme.installments.length === 0 &&
+    (!Array.isArray(customerScheme.payments) ||
+      customerScheme.payments.length === 0)
+  );
+};
+
+const getCurrentMonthInstallment = (
+  customerScheme: any
+) => {
+  if (
+    !Array.isArray(
+      customerScheme?.installments
+    )
+  ) {
+    return null;
+  }
+
+  const now = new Date();
+
+  return (
+    [...customerScheme.installments]
+      .filter(
+        (item: any) =>
+          item.status ===
+            "UPCOMING" &&
+          isSameIndiaMonth(
+            new Date(
+              item.dueDate
+            ),
+            now
+          )
+      )
+      .sort(
+        (a: any, b: any) =>
+          Number(
+            a.installmentNumber
+          ) -
+          Number(
+            b.installmentNumber
+          )
+      )[0] ?? null
+  );
+};
+
+const getOfflinePaymentTotal = (
+  customerScheme: any,
+  paymentType: OfflinePaymentType,
+  missedCount = 1
+) => {
+  if (
+    paymentType ===
+    "CURRENT"
+  ) {
+    const current =
+      getCurrentMonthInstallment(
+        customerScheme
+      );
+
+    return Number(
+      current?.amount || 0
+    );
+  }
+
+  return getMissedInstallments(
+    customerScheme
+  )
+    .slice(
+      0,
+      missedCount
+    )
+    .reduce(
+      (
+        sum: number,
+        item: any
+      ) =>
+        sum +
+        Number(
+          item.amount || 0
+        ),
+      0
+    );
 };
 
 const getSchemeIcon = (scheme: any) => {
@@ -118,6 +336,7 @@ const SuperadminCustomerManagement = () => {
 
   const [isAssigning, setIsAssigning] = useState(false);
   const [assigningSchemeId, setAssigningSchemeId] = useState("");
+  const [assigningInstallmentAmount, setAssigningInstallmentAmount] = useState(1000);
   const [isProcessingPayment, setIsProcessingPayment] = useState<string | null>(null);
 
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
@@ -125,9 +344,23 @@ const SuperadminCustomerManagement = () => {
   const [isSavingPassword, setIsSavingPassword] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
 
+  const [legacySchemeToInitialize, setLegacySchemeToInitialize] =
+    useState<any | null>(null);
+  const [legacyInstallmentAmount, setLegacyInstallmentAmount] =
+    useState<number>(1000);
+  const [isInitializingLegacyScheme, setIsInitializingLegacyScheme] =
+    useState(false);
+
   const [offlinePaymentScheme, setOfflinePaymentScheme] = useState<any | null>(null);
+  const [offlinePaymentType, setOfflinePaymentType] =
+    useState<OfflinePaymentType>("CURRENT");
   const [missedInstallmentsToClear, setMissedInstallmentsToClear] = useState(1);
   const [isOfflinePaymentDialogOpen, setIsOfflinePaymentDialogOpen] = useState(false);
+  const [paymentSplits, setPaymentSplits] =
+    useState<PaymentSplitForm[]>(
+      createDefaultPaymentSplits()
+    );
+  const [offlinePaymentNote, setOfflinePaymentNote] = useState("");
 
   const [form, setForm] = useState({ name: "", username: "", password: "", phone: "" });
   const [toastMessage, setToastMessage] = useState("");
@@ -227,23 +460,44 @@ const SuperadminCustomerManagement = () => {
     doc.save(`${customer.name}_Suvarna_Report.pdf`);
   };
 
-  const handleManualPayment = async (customerScheme: any) => {
-    const missedInstallments = getMissedInstallments(customerScheme);
+  const startFirstOfflinePayment = (customerScheme: any) => {
+    const current = getCurrentMonthInstallment(customerScheme);
+    if (current) {
+      openOfflinePaymentDialog(customerScheme, "CURRENT");
+      return;
+    }
 
-    if (missedInstallments.length === 0) {
-      setToastMessage("There are no missed installments to clear.");
+    if (isUninitializedZeroPaymentScheme(customerScheme)) {
+      setLegacySchemeToInitialize(customerScheme);
+      setLegacyInstallmentAmount(
+        getDefaultAssignmentAmount(customerScheme.scheme)
+      );
+      return;
+    }
+
+    setToastMessage(
+      "No current-month unpaid installment is available. Review the installment schedule."
+    );
+    setShowToast(true);
+  };
+
+  const initializeLegacyEnrollment = async () => {
+    if (!legacySchemeToInitialize || !selectedCustomer?.id) return;
+
+    if (
+      !ASSIGNMENT_AMOUNT_OPTIONS.includes(
+        legacyInstallmentAmount as (typeof ASSIGNMENT_AMOUNT_OPTIONS)[number]
+      )
+    ) {
+      setToastMessage("Select a valid installment amount.");
       setShowToast(true);
       return;
     }
 
-    const installmentsToPay = missedInstallments.slice(0, missedInstallmentsToClear);
-    const installmentIds = installmentsToPay.map((item: any) => item.id);
-
-    setIsProcessingPayment(customerScheme.id);
-
+    setIsInitializingLegacyScheme(true);
     try {
-      const res = await fetch(
-        "https://suvarnagold-16e5.vercel.app/api/schemes/payoffline",
+      const response = await fetch(
+        "https://suvarnagold-16e5.vercel.app/api/schemes/assign-scheme",
         {
           method: "POST",
           headers: {
@@ -251,45 +505,475 @@ const SuperadminCustomerManagement = () => {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            customerSchemeId: customerScheme.id,
-            installmentIds,
+            action: "INITIALIZE_EXISTING",
+            customerSchemeId: legacySchemeToInitialize.id,
+            installmentAmount: legacyInstallmentAmount,
           }),
         }
       );
 
-      const data = await res.json();
+      const data = await response.json();
 
-      if (!res.ok) {
-        setToastMessage(data?.error || "Unable to clear the missed installment.");
+      if (!response.ok || !data?.enrollment) {
+        throw new Error(data?.error || "Unable to initialize the first installment.");
+      }
+
+      const updatedEnrollment = data.enrollment;
+      setSelectedCustomer((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              schemes: (prev.schemes || []).map((cs: any) =>
+                cs.id === updatedEnrollment.id ? updatedEnrollment : cs
+              ),
+            }
+          : prev
+      );
+
+      setLegacySchemeToInitialize(null);
+      setToastMessage(
+        `Installment fixed at ₹${legacyInstallmentAmount.toLocaleString("en-IN")}/month. Record the first store payment below.`
+      );
+      setShowToast(true);
+
+      customerRegistryCache = { customers: null, schemes: null };
+      openOfflinePaymentDialog(updatedEnrollment, "CURRENT");
+    } catch (error: any) {
+      console.error("Initialize first installment error:", error);
+      setToastMessage(error?.message || "Unable to prepare first installment.");
+      setShowToast(true);
+    } finally {
+      setIsInitializingLegacyScheme(false);
+    }
+  };
+
+  const openOfflinePaymentDialog = (
+    customerScheme: any,
+    paymentType: OfflinePaymentType
+  ) => {
+    const total =
+      getOfflinePaymentTotal(
+        customerScheme,
+        paymentType,
+        1
+      );
+
+    if (
+      paymentType ===
+      "CURRENT"
+    ) {
+      const current =
+        getCurrentMonthInstallment(
+          customerScheme
+        );
+
+      if (!current) {
+        setToastMessage(
+          "There is no current-month installment available for offline payment."
+        );
+        setShowToast(true);
+        return;
+      }
+    }
+
+    if (
+      paymentType ===
+        "MISSED" &&
+      getMissedInstallments(
+        customerScheme
+      ).length === 0
+    ) {
+      setToastMessage(
+        "There are no missed installments to clear."
+      );
+      setShowToast(true);
+      return;
+    }
+
+    setOfflinePaymentScheme(
+      customerScheme
+    );
+
+    setOfflinePaymentType(
+      paymentType
+    );
+
+    setMissedInstallmentsToClear(
+      1
+    );
+
+    setPaymentSplits(
+      createDefaultPaymentSplits(
+        total
+      )
+    );
+
+    setOfflinePaymentNote("");
+
+    setIsOfflinePaymentDialogOpen(
+      true
+    );
+  };
+
+  const resetOfflinePaymentDialog =
+    () => {
+      setOfflinePaymentScheme(
+        null
+      );
+
+      setOfflinePaymentType(
+        "CURRENT"
+      );
+
+      setMissedInstallmentsToClear(
+        1
+      );
+
+      setPaymentSplits(
+        createDefaultPaymentSplits()
+      );
+
+      setOfflinePaymentNote("");
+    };
+
+  const updatePaymentSplit = (
+    method: SchemePaymentMethod,
+    patch: Partial<
+      PaymentSplitForm
+    >
+  ) => {
+    setPaymentSplits(
+      (previous) =>
+        previous.map(
+          (split) =>
+            split.method ===
+            method
+              ? {
+                  ...split,
+                  ...patch,
+                }
+              : split
+        )
+    );
+  };
+
+  const handlePaymentMethodToggle = (
+    method: SchemePaymentMethod
+  ) => {
+    setPaymentSplits(
+      (previous) =>
+        previous.map(
+          (split) => {
+            if (
+              split.method !==
+              method
+            ) {
+              return split;
+            }
+
+            const selected =
+              !split.selected;
+
+            return {
+              ...split,
+              selected,
+              amount:
+                selected
+                  ? split.amount
+                  : "",
+              reference:
+                selected
+                  ? split.reference
+                  : "",
+            };
+          }
+        )
+    );
+  };
+
+  const handleMissedCountChange = (
+    value: number
+  ) => {
+    if (
+      !offlinePaymentScheme
+    ) {
+      return;
+    }
+
+    setMissedInstallmentsToClear(
+      value
+    );
+
+    const total =
+      getOfflinePaymentTotal(
+        offlinePaymentScheme,
+        "MISSED",
+        value
+      );
+
+    // Reset tender allocation when the selected missed total changes.
+    setPaymentSplits(
+      createDefaultPaymentSplits(
+        total
+      )
+    );
+  };
+
+  const handleManualPayment =
+    async () => {
+      if (
+        !offlinePaymentScheme
+      ) {
+        return;
+      }
+
+      const customerScheme =
+        offlinePaymentScheme;
+
+      const expectedAmount =
+        getOfflinePaymentTotal(
+          customerScheme,
+          offlinePaymentType,
+          missedInstallmentsToClear
+        );
+
+      const activeSplits =
+        paymentSplits
+          .filter(
+            (split) =>
+              split.selected
+          )
+          .map(
+            (split) => ({
+              method:
+                split.method,
+
+              amount:
+                Number(
+                  split.amount ||
+                    0
+                ),
+
+              reference:
+                split.reference
+                  .trim() ||
+                undefined,
+            })
+          )
+          .filter(
+            (split) =>
+              split.amount >
+              0
+          );
+
+      const receivedAmount =
+        activeSplits.reduce(
+          (
+            sum,
+            split
+          ) =>
+            sum +
+            split.amount,
+          0
+        );
+
+      if (
+        activeSplits.length ===
+        0
+      ) {
+        setToastMessage(
+          "Select at least one payment method and enter the amount."
+        );
         setShowToast(true);
         return;
       }
 
-      setToastMessage(
-        installmentsToPay.length === 1
-          ? "Missed installment cleared successfully ✅"
-          : `${installmentsToPay.length} missed installments cleared successfully ✅`
+      if (
+        Math.abs(
+          receivedAmount -
+            expectedAmount
+        ) > 0.009
+      ) {
+        setToastMessage(
+          `Payment methods total must exactly equal ₹${Number(
+            expectedAmount
+          ).toLocaleString("en-IN")}.`
+        );
+        setShowToast(true);
+        return;
+      }
+
+      const currentInstallment =
+        getCurrentMonthInstallment(
+          customerScheme
+        );
+
+      const missedInstallments =
+        getMissedInstallments(
+          customerScheme
+        );
+
+      const installmentsToPay =
+        missedInstallments.slice(
+          0,
+          missedInstallmentsToClear
+        );
+
+      const installmentIds =
+        installmentsToPay.map(
+          (item: any) =>
+            item.id
+        );
+
+      setIsProcessingPayment(
+        customerScheme.id
       );
-      setShowToast(true);
 
-      setIsOfflinePaymentDialogOpen(false);
-      setOfflinePaymentScheme(null);
-      setMissedInstallmentsToClear(1);
+      try {
+        const res =
+          await fetch(
+            "https://suvarnagold-16e5.vercel.app/api/schemes/payoffline",
+            {
+              method: "POST",
 
-      customerRegistryCache = { customers: null, schemes: null };
-      await refreshSelectedCustomer();
-      await fetchData(true);
-    } catch (error) {
-      console.error("Offline payment error:", error);
-      setToastMessage("Unable to record offline payment.");
-      setShowToast(true);
-    } finally {
-      setIsProcessingPayment(null);
-    }
-  };
+              headers: {
+                "Content-Type":
+                  "application/json",
+
+                Authorization:
+                  `Bearer ${token}`,
+              },
+
+              body:
+                JSON.stringify({
+                  customerSchemeId:
+                    customerScheme.id,
+
+                  paymentType:
+                    offlinePaymentType,
+
+                  ...(offlinePaymentType ===
+                  "CURRENT"
+                    ? {
+                        installmentId:
+                          currentInstallment
+                            ?.id,
+                      }
+                    : {
+                        installmentIds,
+                      }),
+
+                  payments:
+                    activeSplits,
+
+                  note:
+                    offlinePaymentNote
+                      .trim() ||
+                    undefined,
+                }),
+            }
+          );
+
+        const data =
+          await res.json();
+
+        if (!res.ok) {
+          setToastMessage(
+            data?.error ||
+              "Unable to record offline payment."
+          );
+          setShowToast(
+            true
+          );
+          return;
+        }
+
+        const gramsAdded =
+          Number(
+            data?.summary
+              ?.totalGramsAdded ||
+              0
+          );
+
+        const rateType =
+          String(
+            data?.summary
+              ?.rateType ||
+              ""
+          );
+
+        if (
+          rateType !==
+            "CASH" &&
+          gramsAdded > 0
+        ) {
+          setToastMessage(
+            `${offlinePaymentType === "CURRENT" ? "Offline payment" : "Missed payment"} recorded successfully ✅ ${gramsAdded.toFixed(
+              3
+            )}g added to the customer wallet.`
+          );
+        } else {
+          setToastMessage(
+            `${
+              offlinePaymentType ===
+              "CURRENT"
+                ? "Offline payment"
+                : "Missed payment"
+            } recorded successfully ✅`
+          );
+        }
+
+        setShowToast(true);
+
+        setIsOfflinePaymentDialogOpen(
+          false
+        );
+
+        resetOfflinePaymentDialog();
+
+        customerRegistryCache = {
+          customers: null,
+          schemes: null,
+        };
+
+        await refreshSelectedCustomer();
+        await fetchData(
+          true
+        );
+      } catch (error) {
+        console.error(
+          "Offline payment error:",
+          error
+        );
+
+        setToastMessage(
+          "Unable to record offline payment."
+        );
+
+        setShowToast(
+          true
+        );
+      } finally {
+        setIsProcessingPayment(
+          null
+        );
+      }
+    };
 
   const handleAssignNewScheme = async () => {
-    if (!assigningSchemeId) return;
+    if (!selectedCustomer?.id || !assigningSchemeId) {
+      return;
+    }
+
+    if (
+      !ASSIGNMENT_AMOUNT_OPTIONS.includes(
+        assigningInstallmentAmount as (typeof ASSIGNMENT_AMOUNT_OPTIONS)[number]
+      )
+    ) {
+      setToastMessage("Select a valid monthly installment amount.");
+      setShowToast(true);
+      return;
+    }
 
     setIsCreating(true);
     try {
@@ -304,6 +988,7 @@ const SuperadminCustomerManagement = () => {
           body: JSON.stringify({
             customerId: selectedCustomer.id,
             schemeId: assigningSchemeId,
+            installmentAmount: assigningInstallmentAmount,
           }),
         }
       );
@@ -311,10 +996,13 @@ const SuperadminCustomerManagement = () => {
       const data = await res.json();
 
       if (res.ok) {
-        setToastMessage("New Portfolio Linked Successfully!");
+        setToastMessage(
+          `Scheme assigned at ₹${assigningInstallmentAmount.toLocaleString("en-IN")}/month. The first installment can now be paid offline.`
+        );
         setShowToast(true);
         setIsAssigning(false);
         setAssigningSchemeId("");
+        setAssigningInstallmentAmount(1000);
         customerRegistryCache = { customers: null, schemes: null };
         await fetchData(true);
         await refreshSelectedCustomer();
@@ -322,6 +1010,10 @@ const SuperadminCustomerManagement = () => {
         setToastMessage(data?.error || "Unable to assign scheme.");
         setShowToast(true);
       }
+    } catch (error) {
+      console.error("Assign scheme error:", error);
+      setToastMessage("Unable to assign scheme. Check connection and retry.");
+      setShowToast(true);
     } finally {
       setIsCreating(false);
     }
@@ -585,17 +1277,51 @@ const SuperadminCustomerManagement = () => {
           </DialogHeader>
 
           {isAssigning && (
-            <div className="bg-emerald-50/50 border-b border-emerald-100 p-8 flex gap-4 items-end">
+            <div className="bg-emerald-50/50 border-b border-emerald-100 p-8 flex flex-wrap gap-4 items-end">
               <div className="flex-1 space-y-2">
                 <label className="text-[10px] font-bold uppercase text-emerald-700 ml-1">New Portfolio Assignment</label>
-                <select value={assigningSchemeId} onChange={(e) => setAssigningSchemeId(e.target.value)} className="w-full h-11 rounded-xl bg-white border border-emerald-200 px-3 text-sm font-medium">
+                <select
+                  value={assigningSchemeId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setAssigningSchemeId(id);
+                    const chosen = schemes.find((s) => s.id === id);
+                    setAssigningInstallmentAmount(
+                      getDefaultAssignmentAmount(chosen)
+                    );
+                  }}
+                  className="w-full h-11 rounded-xl bg-white border border-emerald-200 px-3 text-sm font-medium"
+                >
                   <option value="">Select Scheme to Link</option>
                   {schemes.map((s) => (
                     <option key={s.id} value={s.id}>{s.name} — {getSchemeTypeLabel(s)}</option>
                   ))}
                 </select>
               </div>
-              <Button onClick={handleAssignNewScheme} disabled={isCreating || !assigningSchemeId} className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-8 uppercase text-[10px] tracking-widest">
+              <div className="w-full md:w-48 space-y-2">
+                <label
+                  htmlFor="assignment-installment-amount"
+                  className="text-[10px] font-bold uppercase text-emerald-700 ml-1"
+                >
+                  Monthly Installment
+                </label>
+                <select
+                  id="assignment-installment-amount"
+                  value={assigningInstallmentAmount}
+                  onChange={(e) =>
+                    setAssigningInstallmentAmount(Number(e.target.value))
+                  }
+                  className="w-full h-11 rounded-xl bg-white border border-emerald-200 px-3 text-sm font-medium"
+                  aria-label="Choose monthly installment amount for this scheme"
+                >
+                  {ASSIGNMENT_AMOUNT_OPTIONS.map((amount) => (
+                    <option key={amount} value={amount}>
+                      ₹{amount.toLocaleString("en-IN")}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <Button onClick={handleAssignNewScheme} disabled={isCreating || !assigningSchemeId || assigningInstallmentAmount <= 0} className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-8 uppercase text-[10px] tracking-widest">
                 {isCreating ? <Loader2 className="animate-spin" /> : "Confirm Link"}
               </Button>
             </div>
@@ -613,6 +1339,10 @@ const SuperadminCustomerManagement = () => {
               {selectedCustomer?.schemes?.map((cs: any) => {
                 const rateType = normalizeRateType(cs.scheme);
                 const missed = getMissedInstallments(cs);
+                const currentInstallment =
+                  getCurrentMonthInstallment(
+                    cs
+                  );
                 const SchemeIcon = getSchemeIcon(cs.scheme);
 
                 return (
@@ -673,20 +1403,55 @@ const SuperadminCustomerManagement = () => {
                         <p className="font-bold text-gold text-lg">₹{Number(cs.remainingAmount || 0).toLocaleString()}</p>
                       </div>
 
-                      {!cs.isCompleted && missed.length > 0 && (
-                        <Button
-                          size="sm"
-                          onClick={() => {
-                            setOfflinePaymentScheme(cs);
-                            setMissedInstallmentsToClear(1);
-                            setIsOfflinePaymentDialogOpen(true);
-                          }}
-                          disabled={isProcessingPayment === cs.id}
-                          className="rounded-full h-11 px-5 bg-orange-600 text-white hover:bg-orange-700 font-bold text-[10px] gap-2 shadow-lg tracking-widest uppercase"
-                        >
-                          {isProcessingPayment === cs.id ? <Loader2 className="animate-spin w-4 h-4" /> : <CreditCard size={14} />}
-                          Clear Missed
-                        </Button>
+                      {!cs.isCompleted && (
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {(currentInstallment || isUninitializedZeroPaymentScheme(cs)) && (
+                            <Button
+                              size="sm"
+                              onClick={() =>
+                                startFirstOfflinePayment(cs)
+                              }
+                              disabled={
+                                isProcessingPayment ===
+                                cs.id
+                              }
+                              className="rounded-full h-11 px-5 bg-slate-900 text-white hover:bg-black font-bold text-[10px] gap-2 shadow-lg tracking-widest uppercase"
+                            >
+                              {isProcessingPayment ===
+                              cs.id ? (
+                                <Loader2 className="animate-spin w-4 h-4" />
+                              ) : (
+                                <CreditCard size={14} />
+                              )}
+                              Pay Offline
+                            </Button>
+                          )}
+
+                          {missed.length > 0 && (
+                            <Button
+                              size="sm"
+                              onClick={() =>
+                                openOfflinePaymentDialog(
+                                  cs,
+                                  "MISSED"
+                                )
+                              }
+                              disabled={
+                                isProcessingPayment ===
+                                cs.id
+                              }
+                              className="rounded-full h-11 px-5 bg-orange-600 text-white hover:bg-orange-700 font-bold text-[10px] gap-2 shadow-lg tracking-widest uppercase"
+                            >
+                              {isProcessingPayment ===
+                              cs.id ? (
+                                <Loader2 className="animate-spin w-4 h-4" />
+                              ) : (
+                                <AlertTriangle size={14} />
+                              )}
+                              Clear Missed
+                            </Button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -701,81 +1466,572 @@ const SuperadminCustomerManagement = () => {
         </DialogContent>
       </Dialog>
 
+      {/* Existing zero-payment enrollments have no installment schedule.
+          Fix them once by selecting the amount; no payment is marked as paid. */}
       <Dialog
-        open={isOfflinePaymentDialogOpen}
+        open={!!legacySchemeToInitialize}
         onOpenChange={(open) => {
-          setIsOfflinePaymentDialogOpen(open);
-          if (!open) {
-            setOfflinePaymentScheme(null);
-            setMissedInstallmentsToClear(1);
+          if (!open && !isInitializingLegacyScheme) {
+            setLegacySchemeToInitialize(null);
           }
         }}
       >
-        <DialogContent className="max-w-md max-h-[85vh] overflow-y-auto rounded-[2rem] border-gold/20 bg-white">
+        <DialogContent className="max-w-md rounded-[2rem] border-gold/20 bg-white">
           <DialogHeader>
-            <DialogTitle className="font-serif text-2xl">Clear Missed Payment</DialogTitle>
+            <DialogTitle className="font-serif text-2xl">
+              Set First Installment
+            </DialogTitle>
+          </DialogHeader>
+
+          {legacySchemeToInitialize && (
+            <div className="space-y-5">
+              <div className="rounded-xl bg-slate-50 p-4 border border-slate-200">
+                <p className="font-bold">{legacySchemeToInitialize.scheme?.name}</p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  This existing enrollment has no payment schedule yet.
+                  Choose the fixed monthly amount before recording its first payment.
+                  No payment will be marked paid until you record it.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <label
+                  htmlFor="legacy-installment-amount"
+                  className="text-xs font-semibold"
+                >
+                  Monthly installment amount
+                </label>
+                <select
+                  id="legacy-installment-amount"
+                  className="h-11 w-full rounded-xl border border-gold/20 px-3 bg-white"
+                  value={legacyInstallmentAmount}
+                  onChange={(e) => setLegacyInstallmentAmount(Number(e.target.value))}
+                  disabled={isInitializingLegacyScheme}
+                >
+                  {ASSIGNMENT_AMOUNT_OPTIONS.map((amount) => (
+                    <option key={amount} value={amount}>
+                      ₹{amount.toLocaleString("en-IN")}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <p className="text-sm text-muted-foreground">
+                Full scheme amount: ₹{(
+                  legacyInstallmentAmount *
+                  Number(legacySchemeToInitialize.scheme?.durationMonths || 11)
+                ).toLocaleString("en-IN")}
+              </p>
+
+              <Button
+                className="w-full h-12 rounded-xl bg-slate-900 text-white hover:bg-black"
+                disabled={isInitializingLegacyScheme}
+                onClick={initializeLegacyEnrollment}
+              >
+                {isInitializingLegacyScheme ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Preparing...</>
+                ) : (
+                  "Continue to Pay Offline"
+                )}
+              </Button>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={
+          isOfflinePaymentDialogOpen
+        }
+        onOpenChange={(open) => {
+          setIsOfflinePaymentDialogOpen(
+            open
+          );
+
+          if (!open) {
+            resetOfflinePaymentDialog();
+          }
+        }}
+      >
+        <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto rounded-[2rem] border-gold/20 bg-white">
+          <DialogHeader>
+            <DialogTitle className="font-serif text-2xl">
+              {offlinePaymentType ===
+              "CURRENT"
+                ? "Record Offline Payment"
+                : "Clear Missed Payment"}
+            </DialogTitle>
           </DialogHeader>
 
           {offlinePaymentScheme && (
             <div className="space-y-5">
               <div className="rounded-2xl border border-gold/10 bg-slate-50 p-4">
-                <p className="text-xs text-muted-foreground">Scheme</p>
-                <p className="mt-1 font-bold">{offlinePaymentScheme.scheme?.name}</p>
-                <p className="mt-1 text-[10px] font-semibold text-gold">{getSchemeTypeLabel(offlinePaymentScheme.scheme)}</p>
-              </div>
+                <p className="text-xs text-muted-foreground">
+                  Scheme
+                </p>
 
-              <div>
-                <p className="mb-3 text-[10px] font-black uppercase tracking-wider text-muted-foreground">Missed installments</p>
-                <div className="space-y-2">
-                  {getMissedInstallments(offlinePaymentScheme).map((installment: any, index: number) => {
-                    const selected = index < missedInstallmentsToClear;
-                    return (
-                      <div key={installment.id} className={`flex items-center justify-between rounded-xl border p-3 ${selected ? "border-orange-300 bg-orange-50" : "border-slate-100 bg-white"}`}>
-                        <div>
-                          <p className="text-sm font-bold">Installment #{installment.installmentNumber}</p>
-                          <p className="text-[10px] text-muted-foreground">Due {new Date(installment.dueDate).toLocaleDateString()}</p>
-                        </div>
-                        <p className="font-bold">₹{Number(installment.amount).toLocaleString()}</p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+                <p className="mt-1 font-bold">
+                  {
+                    offlinePaymentScheme
+                      .scheme?.name
+                  }
+                </p>
 
-              {getMissedInstallments(offlinePaymentScheme).length > 1 && (
-                <div>
-                  <label className="mb-2 block text-[10px] font-black uppercase text-muted-foreground">Number to clear</label>
-                  <select
-                    value={missedInstallmentsToClear}
-                    onChange={(e) => setMissedInstallmentsToClear(Number(e.target.value))}
-                    className="h-11 w-full rounded-xl border border-gold/10 bg-white px-3"
-                  >
-                    {getMissedInstallments(offlinePaymentScheme).map((_: any, index: number) => (
-                      <option key={index + 1} value={index + 1}>
-                        Clear first {index + 1} missed {index === 0 ? "installment" : "installments"}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
-                <p className="text-xs leading-5 text-amber-800">
-                  Missed installments are cleared from the oldest month first. Gold and silver schemes use today's live rate when this store payment is recorded.
+                <p className="mt-1 text-[10px] font-semibold text-gold">
+                  {getSchemeTypeLabel(
+                    offlinePaymentScheme
+                      .scheme
+                  )}
                 </p>
               </div>
 
-              <Button
-                className="h-12 w-full rounded-xl bg-slate-900 font-bold text-white hover:bg-black"
-                disabled={isProcessingPayment === offlinePaymentScheme.id}
-                onClick={() => handleManualPayment(offlinePaymentScheme)}
-              >
-                {isProcessingPayment === offlinePaymentScheme.id ? (
-                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Processing...</>
-                ) : (
-                  `Clear ${missedInstallmentsToClear} Missed ${missedInstallmentsToClear === 1 ? "Installment" : "Installments"}`
-                )}
-              </Button>
+              {offlinePaymentType ===
+              "CURRENT" ? (
+                (() => {
+                  const current =
+                    getCurrentMonthInstallment(
+                      offlinePaymentScheme
+                    );
+
+                  return current ? (
+                    <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-emerald-700">
+                        Current Installment
+                      </p>
+
+                      <div className="mt-3 flex items-center justify-between">
+                        <div>
+                          <p className="text-sm font-bold">
+                            Installment #
+                            {
+                              current.installmentNumber
+                            }
+                          </p>
+
+                          <p className="text-[10px] text-muted-foreground">
+                            Last date{" "}
+                            {new Date(
+                              current.dueDate
+                            ).toLocaleDateString(
+                              "en-IN"
+                            )}
+                          </p>
+                        </div>
+
+                        <p className="text-lg font-bold text-emerald-700">
+                          ₹
+                          {Number(
+                            current.amount
+                          ).toLocaleString(
+                            "en-IN"
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                  ) : null;
+                })()
+              ) : (
+                <>
+                  <div>
+                    <p className="mb-3 text-[10px] font-black uppercase tracking-wider text-muted-foreground">
+                      Missed installments
+                    </p>
+
+                    <div className="space-y-2">
+                      {getMissedInstallments(
+                        offlinePaymentScheme
+                      ).map(
+                        (
+                          installment: any,
+                          index: number
+                        ) => {
+                          const selected =
+                            index <
+                            missedInstallmentsToClear;
+
+                          return (
+                            <div
+                              key={
+                                installment.id
+                              }
+                              className={`flex items-center justify-between rounded-xl border p-3 ${
+                                selected
+                                  ? "border-orange-300 bg-orange-50"
+                                  : "border-slate-100 bg-white"
+                              }`}
+                            >
+                              <div>
+                                <p className="text-sm font-bold">
+                                  Installment #
+                                  {
+                                    installment.installmentNumber
+                                  }
+                                </p>
+
+                                <p className="text-[10px] text-muted-foreground">
+                                  Due{" "}
+                                  {new Date(
+                                    installment.dueDate
+                                  ).toLocaleDateString(
+                                    "en-IN"
+                                  )}
+                                </p>
+                              </div>
+
+                              <p className="font-bold">
+                                ₹
+                                {Number(
+                                  installment.amount
+                                ).toLocaleString(
+                                  "en-IN"
+                                )}
+                              </p>
+                            </div>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+
+                  {getMissedInstallments(
+                    offlinePaymentScheme
+                  ).length >
+                    1 && (
+                    <div>
+                      <label className="mb-2 block text-[10px] font-black uppercase text-muted-foreground">
+                        Number to clear
+                      </label>
+
+                      <select
+                        value={
+                          missedInstallmentsToClear
+                        }
+                        onChange={(e) =>
+                          handleMissedCountChange(
+                            Number(
+                              e.target
+                                .value
+                            )
+                          )
+                        }
+                        className="h-11 w-full rounded-xl border border-gold/10 bg-white px-3"
+                      >
+                        {getMissedInstallments(
+                          offlinePaymentScheme
+                        ).map(
+                          (
+                            _: any,
+                            index: number
+                          ) => (
+                            <option
+                              key={
+                                index + 1
+                              }
+                              value={
+                                index + 1
+                              }
+                            >
+                              Clear first{" "}
+                              {index + 1}{" "}
+                              missed{" "}
+                              {index === 0
+                                ? "installment"
+                                : "installments"}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {(() => {
+                const amountDue =
+                  getOfflinePaymentTotal(
+                    offlinePaymentScheme,
+                    offlinePaymentType,
+                    missedInstallmentsToClear
+                  );
+
+                const received =
+                  paymentSplits
+                    .filter(
+                      (split) =>
+                        split.selected
+                    )
+                    .reduce(
+                      (
+                        sum,
+                        split
+                      ) =>
+                        sum +
+                        Number(
+                          split.amount ||
+                            0
+                        ),
+                      0
+                    );
+
+                const remaining =
+                  Math.max(
+                    0,
+                    amountDue -
+                      received
+                  );
+
+                const excess =
+                  Math.max(
+                    0,
+                    received -
+                      amountDue
+                  );
+
+                const exact =
+                  Math.abs(
+                    received -
+                      amountDue
+                  ) <=
+                  0.009;
+
+                return (
+                  <>
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                      <div className="flex justify-between text-sm">
+                        <span className="font-semibold text-muted-foreground">
+                          Amount Due
+                        </span>
+
+                        <span className="font-bold text-slate-900">
+                          ₹
+                          {Number(
+                            amountDue
+                          ).toLocaleString(
+                            "en-IN"
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="mt-2 flex justify-between text-sm">
+                        <span className="font-semibold text-muted-foreground">
+                          Entered
+                        </span>
+
+                        <span className="font-bold text-slate-900">
+                          ₹
+                          {Number(
+                            received
+                          ).toLocaleString(
+                            "en-IN"
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="mt-2 flex justify-between text-sm">
+                        <span
+                          className={`font-semibold ${
+                            exact
+                              ? "text-emerald-600"
+                              : "text-orange-600"
+                          }`}
+                        >
+                          {excess > 0
+                            ? "Excess"
+                            : "Remaining"}
+                        </span>
+
+                        <span
+                          className={`font-bold ${
+                            exact
+                              ? "text-emerald-600"
+                              : "text-orange-600"
+                          }`}
+                        >
+                          ₹
+                          {Number(
+                            excess > 0
+                              ? excess
+                              : remaining
+                          ).toLocaleString(
+                            "en-IN"
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="mb-3 text-[10px] font-black uppercase tracking-wider text-muted-foreground">
+                        Payment Methods
+                      </p>
+
+                      <div className="space-y-3">
+                        {paymentSplits.map(
+                          (split) => (
+                            <div
+                              key={
+                                split.method
+                              }
+                              className={`rounded-2xl border p-4 transition-all ${
+                                split.selected
+                                  ? "border-gold/30 bg-gold/[0.03]"
+                                  : "border-slate-100 bg-white"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handlePaymentMethodToggle(
+                                    split.method
+                                  )
+                                }
+                                className="flex w-full items-center justify-between text-left"
+                              >
+                                <span className="font-bold text-sm">
+                                  {
+                                    split.label
+                                  }
+                                </span>
+
+                                <span
+                                  className={`h-5 w-5 rounded-md border flex items-center justify-center ${
+                                    split.selected
+                                      ? "border-gold bg-gold text-white"
+                                      : "border-slate-300"
+                                  }`}
+                                >
+                                  {split.selected && (
+                                    <Check
+                                      size={
+                                        13
+                                      }
+                                    />
+                                  )}
+                                </span>
+                              </button>
+
+                              {split.selected && (
+                                <div className="mt-3 space-y-2">
+                                  <Input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    placeholder="Amount"
+                                    value={
+                                      split.amount
+                                    }
+                                    onChange={(
+                                      e
+                                    ) =>
+                                      updatePaymentSplit(
+                                        split.method,
+                                        {
+                                          amount:
+                                            e
+                                              .target
+                                              .value,
+                                        }
+                                      )
+                                    }
+                                    className="h-11 rounded-xl"
+                                  />
+
+                                  {split.method !==
+                                    "CASH" && (
+                                    <Input
+                                      placeholder={`${split.label} reference (optional)`}
+                                      value={
+                                        split.reference
+                                      }
+                                      onChange={(
+                                        e
+                                      ) =>
+                                        updatePaymentSplit(
+                                          split.method,
+                                          {
+                                            reference:
+                                              e
+                                                .target
+                                                .value,
+                                          }
+                                        )
+                                      }
+                                      className="h-10 rounded-xl"
+                                    />
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-2 block text-[10px] font-black uppercase text-muted-foreground">
+                        Note (optional)
+                      </label>
+
+                      <Input
+                        placeholder="Store payment note"
+                        value={
+                          offlinePaymentNote
+                        }
+                        onChange={(e) =>
+                          setOfflinePaymentNote(
+                            e.target.value
+                          )
+                        }
+                        className="h-11 rounded-xl"
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
+                      <p className="text-xs leading-5 text-amber-800">
+                        {offlinePaymentType ===
+                        "MISSED"
+                          ? "Missed installments are cleared from the oldest month first. "
+                          : "This records the current month installment at the store. "}
+                        Gold and silver schemes use today&apos;s live rate. The calculated weight is added to the customer&apos;s scheme wallet and payment history automatically.
+                      </p>
+                    </div>
+
+                    <Button
+                      className="h-12 w-full rounded-xl bg-slate-900 font-bold text-white hover:bg-black disabled:opacity-50"
+                      disabled={
+                        isProcessingPayment ===
+                          offlinePaymentScheme.id ||
+                        !exact ||
+                        amountDue <= 0
+                      }
+                      onClick={
+                        handleManualPayment
+                      }
+                    >
+                      {isProcessingPayment ===
+                      offlinePaymentScheme.id ? (
+                        <>
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          Processing...
+                        </>
+                      ) : offlinePaymentType ===
+                        "CURRENT" ? (
+                        `Record Payment ₹${Number(
+                          amountDue
+                        ).toLocaleString(
+                          "en-IN"
+                        )}`
+                      ) : (
+                        `Clear ${missedInstallmentsToClear} Missed ${
+                          missedInstallmentsToClear ===
+                          1
+                            ? "Installment"
+                            : "Installments"
+                        }`
+                      )}
+                    </Button>
+                  </>
+                );
+              })()}
             </div>
           )}
         </DialogContent>

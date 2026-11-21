@@ -424,6 +424,14 @@ enum InstallmentPaymentMode {
   OFFLINE
 }
 
+
+enum SchemePaymentMethod {
+  CASH
+  UPI
+  DEBIT_CARD
+  CREDIT_CARD
+}
+
 // ============================================================
 // SCHEME
 // ============================================================
@@ -631,12 +639,54 @@ model PaymentHistory {
 
   customerScheme CustomerScheme @relation(fields: [customerSchemeId], references: [id], onDelete: Cascade)
 
+  splits SchemePaymentSplit[]
+
   @@index([customerSchemeId])
   @@index([paidAt])
   @@index([rateType])
 }
 
 // ============================================================
+
+
+// ============================================================
+// SCHEME PAYMENT SPLIT
+// ============================================================
+//
+// Stores the individual tender methods used for one scheme
+// installment payment.
+//
+// Example:
+// PaymentHistory.amountPaid = 10000
+//
+// splits:
+// CASH        = 3000
+// UPI         = 2000
+// DEBIT_CARD  = 5000
+//
+// Total of all split rows must equal PaymentHistory.amountPaid.
+// ============================================================
+
+model SchemePaymentSplit {
+  id String @id @default(uuid())
+
+  paymentHistoryId String
+
+  method SchemePaymentMethod
+
+  amount Float
+
+  // Optional UPI/card/store reference.
+  reference String?
+
+  createdAt DateTime @default(now())
+
+  paymentHistory PaymentHistory @relation(fields: [paymentHistoryId], references: [id], onDelete: Cascade)
+
+  @@index([paymentHistoryId])
+  @@index([method])
+}
+
 // COUPON
 // ============================================================
 
@@ -823,3 +873,4 @@ model ProductImgs {
 
   createdAt DateTime @default(now())
 }
+

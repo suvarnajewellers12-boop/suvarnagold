@@ -33,7 +33,7 @@ export async function OPTIONS() {
 }
 
 // ============================================================
-// RATE TYPE
+// TYPES
 // ============================================================
 
 type SchemeRateType =
@@ -42,6 +42,119 @@ type SchemeRateType =
   | "GOLD_18K"
   | "SILVER";
 
+type OfflinePaymentType =
+  | "CURRENT"
+  | "MISSED";
+
+type SchemePaymentMethod =
+  | "CASH"
+  | "UPI"
+  | "DEBIT_CARD"
+  | "CREDIT_CARD";
+
+type IncomingPaymentSplit = {
+  method: SchemePaymentMethod;
+  amount: number;
+  reference?: string | null;
+};
+
+type NormalizedPaymentSplit = {
+  method: SchemePaymentMethod;
+  amount: number;
+  reference: string | null;
+};
+
+const ALLOWED_PAYMENT_METHODS:
+  SchemePaymentMethod[] = [
+    "CASH",
+    "UPI",
+    "DEBIT_CARD",
+    "CREDIT_CARD",
+  ];
+
+// ============================================================
+// NUMBER HELPERS
+// ============================================================
+
+function roundMoney(value: number) {
+  return Math.round(
+    (value + Number.EPSILON) *
+      100
+  ) / 100;
+}
+
+function roundWeight(value: number) {
+  return Math.round(
+    (value + Number.EPSILON) *
+      1_000_000
+  ) / 1_000_000;
+}
+
+// ============================================================
+// INDIA MONTH HELPERS
+// ============================================================
+
+function getIndiaDateParts(
+  date = new Date()
+) {
+  const formatter =
+    new Intl.DateTimeFormat(
+      "en-GB",
+      {
+        timeZone:
+          "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }
+    );
+
+  const parts =
+    formatter.formatToParts(
+      date
+    );
+
+  const getValue = (
+    type: string
+  ) =>
+    parts.find(
+      (part) =>
+        part.type === type
+    )?.value ?? "";
+
+  return {
+    year: Number(
+      getValue("year")
+    ),
+    month: Number(
+      getValue("month")
+    ),
+    day: Number(
+      getValue("day")
+    ),
+  };
+}
+
+function isSameIndiaMonth(
+  first: Date,
+  second: Date
+) {
+  const a =
+    getIndiaDateParts(
+      first
+    );
+
+  const b =
+    getIndiaDateParts(
+      second
+    );
+
+  return (
+    a.year === b.year &&
+    a.month === b.month
+  );
+}
+
 // ============================================================
 // FETCH CURRENT METAL RATE
 // ============================================================
@@ -49,7 +162,9 @@ type SchemeRateType =
 async function getLiveRate(
   rateType: SchemeRateType
 ): Promise<number | null> {
-  if (rateType === "CASH") {
+  if (
+    rateType === "CASH"
+  ) {
     return null;
   }
 
@@ -74,15 +189,18 @@ async function getLiveRate(
 
   switch (rateType) {
     case "GOLD_22K":
-      rawRate = data?.gold22;
+      rawRate =
+        data?.gold22;
       break;
 
     case "GOLD_18K":
-      rawRate = data?.gold18;
+      rawRate =
+        data?.gold18;
       break;
 
     case "SILVER":
-      rawRate = data?.silver;
+      rawRate =
+        data?.silver;
       break;
 
     default:
@@ -91,14 +209,18 @@ async function getLiveRate(
 
   const parsedRate =
     Number.parseFloat(
-      String(rawRate ?? "").replace(
+      String(
+        rawRate ?? ""
+      ).replace(
         /[^0-9.]/g,
         ""
       )
     );
 
   if (
-    !Number.isFinite(parsedRate) ||
+    !Number.isFinite(
+      parsedRate
+    ) ||
     parsedRate <= 0
   ) {
     throw new Error(
@@ -110,20 +232,293 @@ async function getLiveRate(
 }
 
 // ============================================================
+// NORMALIZE PAYMENT SPLITS
+//
+// Multiple rows of the same method are merged.
+// Example:
+//
+// CASH 1000 + CASH 500
+//
+// becomes:
+//
+// CASH 1500
+// ============================================================
+
+function normalizePaymentSplits(
+  input: unknown
+):
+  | NormalizedPaymentSplit[]
+  | null {
+  if (
+    !Array.isArray(input) ||
+    input.length === 0
+  ) {
+    return null;
+  }
+
+  const grouped =
+    new Map<
+      SchemePaymentMethod,
+      NormalizedPaymentSplit
+    >();
+
+  for (
+    const raw
+    of input
+  ) {
+    const method =
+      String(
+        raw?.method ?? ""
+      )
+        .trim()
+        .toUpperCase() as
+        SchemePaymentMethod;
+
+    if (
+      !ALLOWED_PAYMENT_METHODS
+        .includes(method)
+    ) {
+      throw new Error(
+        `Unsupported payment method: ${method || "UNKNOWN"}.`
+      );
+    }
+
+    const amount =
+      roundMoney(
+        Number(
+          raw?.amount
+        )
+      );
+
+    if (
+      !Number.isFinite(
+        amount
+      ) ||
+      amount <= 0
+    ) {
+      throw new Error(
+        `Invalid amount for ${method}.`
+      );
+    }
+
+    const referenceValue =
+      raw?.reference == null
+        ? null
+        : String(
+            raw.reference
+          ).trim() ||
+          null;
+
+    const existing =
+      grouped.get(
+        method
+      );
+
+    if (existing) {
+      existing.amount =
+        roundMoney(
+          existing.amount +
+            amount
+        );
+
+      if (
+        !existing.reference &&
+        referenceValue
+      ) {
+        existing.reference =
+          referenceValue;
+      }
+    } else {
+      grouped.set(
+        method,
+        {
+          method,
+          amount,
+          reference:
+            referenceValue,
+        }
+      );
+    }
+  }
+
+  return [
+    ...grouped.values(),
+  ];
+}
+
+// ============================================================
+// ALLOCATE STORE TENDER SPLITS TO EACH INSTALLMENT
+//
+// One PaymentHistory row is created per installment.
+//
+// Example:
+// 2 installments x ₹1000
+//
+// Store receives:
+// CASH ₹1500
+// UPI  ₹500
+//
+// History #1:
+// CASH ₹1000
+//
+// History #2:
+// CASH ₹500
+// UPI  ₹500
+//
+// This preserves:
+// - one installment = one PaymentHistory row
+// - exact tender totals
+// - exact overall amount
+// ============================================================
+
+function allocateSplitsToInstallments(
+  installmentAmounts: number[],
+  splits: NormalizedPaymentSplit[]
+) {
+  const pools =
+    splits.map(
+      (split) => ({
+        ...split,
+        remaining:
+          roundMoney(
+            split.amount
+          ),
+      })
+    );
+
+  const result:
+    NormalizedPaymentSplit[][] =
+    [];
+
+  for (
+    const amountRaw
+    of installmentAmounts
+  ) {
+    let needed =
+      roundMoney(
+        amountRaw
+      );
+
+    const allocated:
+      NormalizedPaymentSplit[] =
+      [];
+
+    for (
+      const pool
+      of pools
+    ) {
+      if (
+        needed <= 0.009
+      ) {
+        break;
+      }
+
+      if (
+        pool.remaining <=
+        0.009
+      ) {
+        continue;
+      }
+
+      const take =
+        roundMoney(
+          Math.min(
+            needed,
+            pool.remaining
+          )
+        );
+
+      if (
+        take <= 0
+      ) {
+        continue;
+      }
+
+      allocated.push({
+        method:
+          pool.method,
+
+        amount:
+          take,
+
+        reference:
+          pool.reference,
+      });
+
+      pool.remaining =
+        roundMoney(
+          pool.remaining -
+            take
+        );
+
+      needed =
+        roundMoney(
+          needed -
+            take
+        );
+    }
+
+    if (
+      needed > 0.009
+    ) {
+      throw new Error(
+        "Unable to allocate payment split across installments."
+      );
+    }
+
+    result.push(
+      allocated
+    );
+  }
+
+  const leftover =
+    roundMoney(
+      pools.reduce(
+        (
+          sum,
+          pool
+        ) =>
+          sum +
+          pool.remaining,
+        0
+      )
+    );
+
+  if (
+    leftover > 0.009
+  ) {
+    throw new Error(
+      "Payment split total exceeds the selected installment total."
+    );
+  }
+
+  return result;
+}
+
+// ============================================================
 // POST
 //
-// PAY MISSED INSTALLMENTS AT STORE
+// STORE / OFFLINE SCHEME PAYMENT
 //
 // Supports:
 //
-// 1 missed installment
-// OR
-// multiple missed installments
+// paymentType = "CURRENT"
+//   -> pays the current calendar-month UPCOMING installment.
 //
-// Does NOT support:
-// future installment payment
-// upcoming installment payment
-// normal current online installment
+// paymentType = "MISSED"
+//   -> pays one or multiple MISSED installments in chronological
+//      order.
+//
+// Backward compatibility:
+//
+// If paymentType is omitted:
+//   -> treated as "MISSED"
+//
+// If payments[] is omitted:
+//   -> entire amount is recorded as CASH.
+//
+// This allows the existing frontend to keep working while the
+// new split-payment UI is introduced.
 // ============================================================
 
 export async function POST(
@@ -152,7 +547,8 @@ export async function POST(
       return NextResponse.json(
         {
           success: false,
-          error: "Unauthorized",
+          error:
+            "Unauthorized",
         },
         {
           status: 401,
@@ -179,7 +575,8 @@ export async function POST(
       return NextResponse.json(
         {
           success: false,
-          error: "Forbidden",
+          error:
+            "Forbidden",
         },
         {
           status: 403,
@@ -199,34 +596,55 @@ export async function POST(
     const {
       customerSchemeId,
 
-      // --------------------------------------------------------
-      // For one missed installment:
-      //
-      // installmentId: "..."
-      //
-      // For multiple:
-      //
-      // installmentIds: ["...", "..."]
-      //
-      // If neither is supplied:
-      // earliest missed installment is paid.
-      // --------------------------------------------------------
+      paymentType:
+        rawPaymentType,
 
       installmentId,
       installmentIds,
 
-      // Optional note from admin.
-      note,
+      payments:
+        rawPayments,
 
-      // Optional external/store reference.
+      note,
       reference,
     } = body;
+
+    const paymentType =
+      String(
+        rawPaymentType ??
+          "MISSED"
+      )
+        .trim()
+        .toUpperCase() as
+        OfflinePaymentType;
+
+    if (
+      paymentType !==
+        "CURRENT" &&
+      paymentType !==
+        "MISSED"
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'paymentType must be "CURRENT" or "MISSED".',
+        },
+        {
+          status: 400,
+          headers:
+            corsHeaders(),
+        }
+      );
+    }
 
     // ==========================================================
     // 3. BASIC VALIDATION
     // ==========================================================
 
-    if (!customerSchemeId) {
+    if (
+      !customerSchemeId
+    ) {
       return NextResponse.json(
         {
           success: false,
@@ -286,7 +704,8 @@ export async function POST(
     }
 
     if (
-      customerScheme.isCompleted
+      customerScheme
+        .isCompleted
     ) {
       return NextResponse.json(
         {
@@ -303,29 +722,19 @@ export async function POST(
     }
 
     // ==========================================================
-    // 5. VALIDATE RATE TYPE
+    // 5. NORMALIZE RATE TYPE
     // ==========================================================
 
     let rateType =
       customerScheme
         .scheme
-        .rateType as SchemeRateType;
+        .rateType as
+        SchemeRateType;
 
-    // ----------------------------------------------------------
-    // LEGACY SAFETY
-    //
-    // Old weighted schemes may have:
-    //
-    // isWeightBased = true
-    // rateType = CASH
-    //
-    // For those legacy schemes, treat them as GOLD_22K.
-    //
-    // New schemes should always have proper rateType.
-    // ----------------------------------------------------------
-
+    // Legacy weighted scheme safety.
     if (
-      rateType === "CASH" &&
+      rateType ===
+        "CASH" &&
       customerScheme
         .scheme
         .isWeightBased
@@ -359,8 +768,12 @@ export async function POST(
     }
 
     // ==========================================================
-    // 6. GET MISSED INSTALLMENTS
+    // 6. SELECT INSTALLMENT(S)
     // ==========================================================
+
+    let selectedInstallments:
+      typeof customerScheme.installments =
+      [];
 
     const allMissedInstallments =
       customerScheme
@@ -369,201 +782,122 @@ export async function POST(
           (item) =>
             item.status ===
             "MISSED"
-        );
-
-    if (
-      allMissedInstallments
-        .length === 0
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-
-          code:
-            "NO_MISSED_INSTALLMENTS",
-
-          error:
-            "There are no missed installments to clear.",
-        },
-        {
-          status: 400,
-          headers:
-            corsHeaders(),
-        }
-      );
-    }
-
-    // ==========================================================
-    // 7. BUILD REQUESTED IDS
-    // ==========================================================
-
-    let requestedIds:
-      string[] = [];
-
-    if (
-      Array.isArray(
-        installmentIds
-      )
-    ) {
-      requestedIds =
-        installmentIds
-          .map(
-            (id: any) =>
-              String(id)
-          )
-          .filter(
-            (id: any) =>
-              id.trim()
-                  .isNotEmpty
-          );
-    }
-
-    if (
-      requestedIds.length ===
-        0 &&
-      installmentId
-    ) {
-      requestedIds = [
-        String(
-          installmentId
-        ),
-      ];
-    }
-
-    // ----------------------------------------------------------
-    // Backwards-compatible behavior:
-    //
-    // If admin does not send installmentId(s),
-    // pay only the EARLIEST missed installment.
-    // ----------------------------------------------------------
-
-    if (
-      requestedIds.length ===
-      0
-    ) {
-      requestedIds = [
-        allMissedInstallments[0]
-          .id,
-      ];
-    }
-
-    // Remove duplicates.
-    requestedIds = [
-      ...new Set(
-        requestedIds
-      ),
-    ];
-
-    // ==========================================================
-    // 8. FIND SELECTED MISSED ROWS
-    // ==========================================================
-
-    const selectedInstallments =
-      allMissedInstallments
-        .filter(
-          (item) =>
-            requestedIds.includes(
-              item.id
-            )
         )
         .sort(
-          (
-            a,
-            b
-          ) =>
+          (a, b) =>
             a.installmentNumber -
             b.installmentNumber
         );
 
-    // ==========================================================
-    // ALL REQUESTED IDs MUST BE VALID MISSED INSTALLMENTS
-    // ==========================================================
+    // ----------------------------------------------------------
+    // CURRENT MONTH STORE PAYMENT
+    // ----------------------------------------------------------
 
     if (
-      selectedInstallments
-        .length !==
-      requestedIds.length
+      paymentType ===
+      "CURRENT"
     ) {
-      return NextResponse.json(
-        {
-          success: false,
+      const now =
+        new Date();
 
-          code:
-            "INVALID_MISSED_INSTALLMENT",
-
-          error:
-            "One or more selected installments are not valid missed installments.",
-        },
-        {
-          status: 400,
-          headers:
-            corsHeaders(),
-        }
-      );
-    }
-
-    // ==========================================================
-    // 9. CHRONOLOGICAL RULE
-    //
-    // Admin can pay:
-    //
-    // earliest missed only
-    //
-    // OR
-    //
-    // earliest missed + next missed + ...
-    //
-    // But cannot skip an earlier missed month.
-    // ==========================================================
-
-    for (
-      let index = 0;
-      index <
-      selectedInstallments
-        .length;
-      index++
-    ) {
-      const expected =
-        allMissedInstallments[
-          index
-        ];
-
-      const selected =
-        selectedInstallments[
-          index
-        ];
+      const currentMonthCandidates =
+        customerScheme
+          .installments
+          .filter(
+            (item) =>
+              item.status ===
+                "UPCOMING" &&
+              isSameIndiaMonth(
+                new Date(
+                  item.dueDate
+                ),
+                now
+              )
+          )
+          .sort(
+            (a, b) =>
+              a.installmentNumber -
+              b.installmentNumber
+          );
 
       if (
-        expected.id !==
-        selected.id
+        currentMonthCandidates
+          .length === 0
       ) {
         return NextResponse.json(
           {
             success: false,
 
             code:
-              "EARLIER_MISSED_INSTALLMENT_PENDING",
+              "NO_CURRENT_INSTALLMENT",
 
             error:
-              "Missed installments must be cleared in chronological order.",
+              "There is no unpaid current-month installment available for offline payment.",
+          },
+          {
+            status: 400,
+            headers:
+              corsHeaders(),
+          }
+        );
+      }
 
-            earliestMissed: {
+      if (
+        currentMonthCandidates
+          .length > 1
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+
+            code:
+              "MULTIPLE_CURRENT_INSTALLMENTS",
+
+            error:
+              "Multiple current-month installments were found. Please review the schedule before recording payment.",
+          },
+          {
+            status: 409,
+            headers:
+              corsHeaders(),
+          }
+        );
+      }
+
+      const current =
+        currentMonthCandidates[0];
+
+      // If frontend sends installmentId, verify it is the
+      // backend-determined current installment.
+      if (
+        installmentId &&
+        String(
+          installmentId
+        ) !== current.id
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+
+            code:
+              "INVALID_CURRENT_INSTALLMENT",
+
+            error:
+              "The selected installment is not the current payable installment.",
+
+            currentInstallment: {
               id:
-                allMissedInstallments[
-                  0
-                ].id,
+                current.id,
 
               installmentNumber:
-                allMissedInstallments[
-                  0
-                ]
+                current
                   .installmentNumber,
 
               dueDate:
-                allMissedInstallments[
-                  0
-                ]
-                  .dueDate,
+                current.dueDate,
+
+              amount:
+                current.amount,
             },
           },
           {
@@ -573,15 +907,222 @@ export async function POST(
           }
         );
       }
+
+      selectedInstallments =
+        [current];
+    }
+
+    // ----------------------------------------------------------
+    // MISSED PAYMENT
+    // ----------------------------------------------------------
+
+    if (
+      paymentType ===
+      "MISSED"
+    ) {
+      if (
+        allMissedInstallments
+          .length === 0
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+
+            code:
+              "NO_MISSED_INSTALLMENTS",
+
+            error:
+              "There are no missed installments to clear.",
+          },
+          {
+            status: 400,
+            headers:
+              corsHeaders(),
+          }
+        );
+      }
+
+      let requestedIds:
+        string[] = [];
+
+      if (
+        Array.isArray(
+          installmentIds
+        )
+      ) {
+        requestedIds =
+          installmentIds
+            .map(
+              (id: any) =>
+                String(id)
+            )
+            .filter(
+              (id: string) =>
+                id
+                  .trim()
+                  .length >
+                0
+            );
+      }
+
+      if (
+        requestedIds.length ===
+          0 &&
+        installmentId
+      ) {
+        requestedIds = [
+          String(
+            installmentId
+          ),
+        ];
+      }
+
+      // Backward-compatible behavior:
+      // no IDs -> earliest missed only.
+      if (
+        requestedIds.length ===
+        0
+      ) {
+        requestedIds = [
+          allMissedInstallments[
+            0
+          ].id,
+        ];
+      }
+
+      requestedIds = [
+        ...new Set(
+          requestedIds
+        ),
+      ];
+
+      selectedInstallments =
+        allMissedInstallments
+          .filter(
+            (item) =>
+              requestedIds.includes(
+                item.id
+              )
+          )
+          .sort(
+            (a, b) =>
+              a.installmentNumber -
+              b.installmentNumber
+          );
+
+      if (
+        selectedInstallments
+          .length !==
+        requestedIds.length
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+
+            code:
+              "INVALID_MISSED_INSTALLMENT",
+
+            error:
+              "One or more selected installments are not valid missed installments.",
+          },
+          {
+            status: 400,
+            headers:
+              corsHeaders(),
+          }
+        );
+      }
+
+      // Cannot skip an earlier missed installment.
+      for (
+        let index = 0;
+        index <
+        selectedInstallments
+          .length;
+        index++
+      ) {
+        const expected =
+          allMissedInstallments[
+            index
+          ];
+
+        const selected =
+          selectedInstallments[
+            index
+          ];
+
+        if (
+          expected.id !==
+          selected.id
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+
+              code:
+                "EARLIER_MISSED_INSTALLMENT_PENDING",
+
+              error:
+                "Missed installments must be cleared in chronological order.",
+
+              earliestMissed: {
+                id:
+                  allMissedInstallments[
+                    0
+                  ].id,
+
+                installmentNumber:
+                  allMissedInstallments[
+                    0
+                  ]
+                    .installmentNumber,
+
+                dueDate:
+                  allMissedInstallments[
+                    0
+                  ]
+                    .dueDate,
+              },
+            },
+            {
+              status: 400,
+              headers:
+                corsHeaders(),
+            }
+          );
+        }
+      }
+    }
+
+    if (
+      selectedInstallments
+        .length === 0
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "No installment selected.",
+        },
+        {
+          status: 400,
+          headers:
+            corsHeaders(),
+        }
+      );
     }
 
     // ==========================================================
-    // 10. LIVE RATE
+    // 7. LIVE RATE
     //
-    // The store cannot manually decide the metal rate.
+    // CASH:
+    //   rateUsed = null
     //
-    // Rate is fetched server-side at the time payment is
-    // recorded.
+    // GOLD_22K / GOLD_18K / SILVER:
+    //   current live rate is fetched server-side.
+    //
+    // The same live rate is applied to all installments in this
+    // single store-payment request.
     // ==========================================================
 
     const rateUsed =
@@ -590,15 +1131,17 @@ export async function POST(
       );
 
     // ==========================================================
-    // 11. CALCULATE EACH MISSED INSTALLMENT
+    // 8. CALCULATE INSTALLMENT AMOUNTS + METAL WEIGHT
     // ==========================================================
 
     const calculations =
       selectedInstallments.map(
         (installment) => {
           const amount =
-            Number(
-              installment.amount
+            roundMoney(
+              Number(
+                installment.amount
+              )
             );
 
           if (
@@ -618,8 +1161,10 @@ export async function POST(
             rateUsed ===
               null
               ? 0
-              : amount /
-                rateUsed;
+              : roundWeight(
+                  amount /
+                    rateUsed
+                );
 
           return {
             installment,
@@ -629,47 +1174,151 @@ export async function POST(
         }
       );
 
-    // ==========================================================
-    // TOTALS
-    // ==========================================================
-
     const totalAmountPaid =
-      calculations.reduce(
-        (
-          sum,
-          item
-        ) =>
-          sum +
-          item.amount,
-        0
+      roundMoney(
+        calculations.reduce(
+          (
+            sum,
+            item
+          ) =>
+            sum +
+            item.amount,
+          0
+        )
       );
 
     const totalGramsAdded =
-      calculations.reduce(
-        (
-          sum,
-          item
-        ) =>
-          sum +
-          item.gramsAdded,
-        0
+      roundWeight(
+        calculations.reduce(
+          (
+            sum,
+            item
+          ) =>
+            sum +
+            item.gramsAdded,
+          0
+        )
       );
 
     const installmentCount =
       calculations.length;
 
     // ==========================================================
-    // 12. TRANSACTION
+    // 9. VALIDATE / BUILD PAYMENT SPLITS
+    //
+    // New frontend:
+    //
+    // payments: [
+    //   { method: "CASH", amount: 3000 },
+    //   { method: "UPI", amount: 2000 },
+    //   { method: "DEBIT_CARD", amount: 5000 }
+    // ]
+    //
+    // Existing frontend compatibility:
+    //
+    // If payments[] is absent, the total is treated as CASH.
+    // ==========================================================
+
+    let normalizedSplits:
+      NormalizedPaymentSplit[];
+
+    const providedSplits =
+      normalizePaymentSplits(
+        rawPayments
+      );
+
+    if (
+      providedSplits
+    ) {
+      const splitTotal =
+        roundMoney(
+          providedSplits.reduce(
+            (
+              sum,
+              split
+            ) =>
+              sum +
+              split.amount,
+            0
+          )
+        );
+
+      if (
+        Math.abs(
+          splitTotal -
+            totalAmountPaid
+        ) > 0.009
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+
+            code:
+              "PAYMENT_SPLIT_TOTAL_MISMATCH",
+
+            error:
+              "Payment method amounts must exactly match the selected installment total.",
+
+            expectedAmount:
+              totalAmountPaid,
+
+            receivedAmount:
+              splitTotal,
+
+            difference:
+              roundMoney(
+                totalAmountPaid -
+                  splitTotal
+              ),
+          },
+          {
+            status: 400,
+            headers:
+              corsHeaders(),
+          }
+        );
+      }
+
+      normalizedSplits =
+        providedSplits;
+    } else {
+      // Legacy compatibility until the admin frontend is updated.
+      normalizedSplits = [
+        {
+          method:
+            "CASH",
+
+          amount:
+            totalAmountPaid,
+
+          reference:
+            reference
+              ? String(
+                  reference
+                )
+              : null,
+        },
+      ];
+    }
+
+    const splitAllocations =
+      allocateSplitsToInstallments(
+        calculations.map(
+          (item) =>
+            item.amount
+        ),
+        normalizedSplits
+      );
+
+    // ==========================================================
+    // 10. TRANSACTION
     // ==========================================================
 
     const result =
       await prisma.$transaction(
         async (tx) => {
           // ====================================================
-          // RE-READ MISSED ROWS INSIDE TRANSACTION
-          //
-          // Prevent double-processing if two admin requests hit
-          // close together.
+          // RE-READ SELECTED ROWS INSIDE TRANSACTION
           // ====================================================
 
           const freshInstallments =
@@ -708,16 +1357,38 @@ export async function POST(
             );
           }
 
+          // Verify no other request processed these rows first.
           for (
             const installment
             of freshInstallments
           ) {
+            const expectedStatus =
+              paymentType ===
+                "CURRENT"
+                ? "UPCOMING"
+                : "MISSED";
+
             if (
               installment.status !==
-              "MISSED"
+              expectedStatus
             ) {
               throw new Error(
-                `Installment ${installment.installmentNumber} has already been processed or is not missed.`
+                `Installment ${installment.installmentNumber} has already been processed or is no longer ${expectedStatus}.`
+              );
+            }
+
+            if (
+              paymentType ===
+                "CURRENT" &&
+              !isSameIndiaMonth(
+                new Date(
+                  installment.dueDate
+                ),
+                new Date()
+              )
+            ) {
+              throw new Error(
+                `Installment ${installment.installmentNumber} is no longer the current-month installment.`
               );
             }
           }
@@ -725,19 +1396,52 @@ export async function POST(
           const paidAt =
             new Date();
 
+          const createdPayments:
+            {
+              paymentHistoryId:
+                string;
+
+              installmentId:
+                string;
+
+              installmentNumber:
+                number;
+
+              amount:
+                number;
+
+              gramsAdded:
+                number;
+
+              splits:
+                NormalizedPaymentSplit[];
+            }[] = [];
+
           // ====================================================
-          // A. PAY EACH MISSED INSTALLMENT
+          // A. PAY EACH INSTALLMENT
           // ====================================================
 
           for (
-            const item
-            of calculations
+            let index = 0;
+            index <
+            calculations.length;
+            index++
           ) {
+            const item =
+              calculations[
+                index
+              ];
+
             const historyId =
               crypto.randomUUID();
 
+            const paymentSplits =
+              splitAllocations[
+                index
+              ];
+
             // --------------------------------------------------
-            // Installment row
+            // INSTALLMENT
             // --------------------------------------------------
 
             await tx
@@ -779,12 +1483,15 @@ export async function POST(
                       ? String(
                           note
                         )
+                      : paymentType ===
+                        "CURRENT"
+                      ? `Current installment ${item.installment.installmentNumber} paid at store`
                       : `Missed installment ${item.installment.installmentNumber} paid at store`,
                 },
               });
 
             // --------------------------------------------------
-            // Payment History
+            // PAYMENT HISTORY
             // --------------------------------------------------
 
             await tx
@@ -802,8 +1509,7 @@ export async function POST(
 
                   rateType,
 
-                  // Keep old field only for 22K backward
-                  // compatibility.
+                  // Legacy compatibility.
                   liveRate22K:
                     rateType ===
                       "GOLD_22K"
@@ -834,10 +1540,67 @@ export async function POST(
                       : `STORE-${item.installment.installmentNumber}-${historyId}`,
                 },
               });
+
+            // --------------------------------------------------
+            // PAYMENT METHOD SPLITS
+            // --------------------------------------------------
+
+            if (
+              paymentSplits.length >
+              0
+            ) {
+              await tx
+                .schemePaymentSplit
+                .createMany({
+                  data:
+                    paymentSplits.map(
+                      (
+                        split
+                      ) => ({
+                        id:
+                          crypto.randomUUID(),
+
+                        paymentHistoryId:
+                          historyId,
+
+                        method:
+                          split.method,
+
+                        amount:
+                          split.amount,
+
+                        reference:
+                          split.reference,
+                      })
+                    ),
+                });
+            }
+
+            createdPayments.push({
+              paymentHistoryId:
+                historyId,
+
+              installmentId:
+                item.installment.id,
+
+              installmentNumber:
+                item
+                  .installment
+                  .installmentNumber,
+
+              amount:
+                item.amount,
+
+              gramsAdded:
+                item.gramsAdded,
+
+              splits:
+                paymentSplits,
+            });
           }
 
           // ====================================================
-          // B. DETERMINE FINAL PROGRESS
+          // B. FINAL SCHEME PROGRESS
           // ====================================================
 
           const finalPaidCount =
@@ -856,11 +1619,13 @@ export async function POST(
           const finalRemainingAmount =
             Math.max(
               0,
-              Number(
-                customerScheme
-                  .remainingAmount
-              ) -
-                totalAmountPaid
+              roundMoney(
+                Number(
+                  customerScheme
+                    .remainingAmount
+                ) -
+                  totalAmountPaid
+              )
             );
 
           const isCompleted =
@@ -873,6 +1638,15 @@ export async function POST(
 
           // ====================================================
           // C. UPDATE CUSTOMER SCHEME
+          //
+          // CASH:
+          //   totalPaid increments
+          //
+          // GOLD / SILVER:
+          //   totalPaid increments
+          //   accumulatedGrams increments
+          //
+          // This is the customer's active scheme wallet/progress.
           // ====================================================
 
           const updated =
@@ -911,7 +1685,13 @@ export async function POST(
               });
 
           // ====================================================
-          // D. COUPON
+          // D. UPDATE CUSTOMER WALLET / COUPON
+          //
+          // CASH:
+          //   Coupon.totalCashValue += amount
+          //
+          // GOLD_22K / GOLD_18K / SILVER:
+          //   Coupon.totalWeightGrams += calculated grams
           // ====================================================
 
           const couponCode =
@@ -920,100 +1700,158 @@ export async function POST(
               .toString("hex")
               .toUpperCase()}`;
 
-          await tx.coupon.upsert({
-            where: {
-              customerSchemeId:
-                customerScheme.id,
-            },
+          const updatedCoupon =
+            await tx
+              .coupon
+              .upsert({
+                where: {
+                  customerSchemeId:
+                    customerScheme.id,
+                },
 
-            update: {
-              // ------------------------------------------------
-              // Weight accumulation
-              // ------------------------------------------------
+                update: {
+                  totalWeightGrams:
+                    rateType ===
+                    "CASH"
+                      ? undefined
+                      : {
+                          increment:
+                            totalGramsAdded,
+                        },
 
-              totalWeightGrams:
-                rateType ===
-                "CASH"
-                  ? undefined
-                  : {
-                      increment:
-                        totalGramsAdded,
-                    },
+                  totalCashValue:
+                    rateType ===
+                    "CASH"
+                      ? {
+                          increment:
+                            totalAmountPaid,
+                        }
+                      : undefined,
 
-              // ------------------------------------------------
-              // CASH value should reflect money contributed.
-              // ------------------------------------------------
+                  isActive:
+                    isCompleted,
+                },
 
-              totalCashValue:
-                rateType ===
-                "CASH"
-                  ? {
-                      increment:
-                        totalAmountPaid,
-                    }
-                  : undefined,
+                create: {
+                  id:
+                    crypto.randomUUID(),
 
-              isActive:
-                isCompleted,
-            },
+                  code:
+                    couponCode,
 
-            create: {
-              id:
-                crypto.randomUUID(),
+                  customerId:
+                    customerScheme
+                      .customerId,
 
-              code:
-                couponCode,
+                  schemeId:
+                    customerScheme
+                      .schemeId,
 
-              customerId:
-                customerScheme
-                  .customerId,
+                  customerSchemeId:
+                    customerScheme.id,
 
-              schemeId:
-                customerScheme
-                  .schemeId,
+                  type:
+                    rateType ===
+                      "CASH"
+                      ? "CASH"
+                      : "WEIGHT",
 
-              customerSchemeId:
-                customerScheme.id,
+                  totalCashValue:
+                    rateType ===
+                    "CASH"
+                      ? totalAmountPaid
+                      : 0,
 
-              type:
-                rateType,
+                  totalWeightGrams:
+                    rateType ===
+                    "CASH"
+                      ? 0
+                      : totalGramsAdded,
 
-              totalCashValue:
-                rateType ===
-                "CASH"
-                  ? totalAmountPaid
-                  : 0,
+                  value:
+                    rateType ===
+                      "CASH"
+                      ? totalAmountPaid
+                      : totalGramsAdded,
 
-              totalWeightGrams:
-                rateType ===
-                "CASH"
-                  ? 0
-                  : totalGramsAdded,
-
-              value:
-                0,
-
-              isActive:
-                isCompleted,
-            },
-          });
+                  isActive:
+                    isCompleted,
+                },
+              });
 
           // ====================================================
-          // E. RETURN
+          // E. VERIFY DATABASE TOTALS BEFORE COMMIT
           // ====================================================
+
+          const paymentHistoryCheck =
+            await tx
+              .paymentHistory
+              .findMany({
+                where: {
+                  id: {
+                    in:
+                      createdPayments.map(
+                        (
+                          payment
+                        ) =>
+                          payment
+                            .paymentHistoryId
+                      ),
+                  },
+                },
+
+                include: {
+                  splits: true,
+                },
+              });
+
+          for (
+            const history
+            of paymentHistoryCheck
+          ) {
+            const splitTotal =
+              roundMoney(
+                history.splits.reduce(
+                  (
+                    sum,
+                    split
+                  ) =>
+                    sum +
+                    Number(
+                      split.amount
+                    ),
+                  0
+                )
+              );
+
+            if (
+              Math.abs(
+                splitTotal -
+                  Number(
+                    history.amountPaid
+                  )
+              ) > 0.009
+            ) {
+              throw new Error(
+                `Payment split verification failed for payment history ${history.id}.`
+              );
+            }
+          }
 
           return {
             updated,
+            updatedCoupon,
+            createdPayments,
             isCompleted,
           };
         },
         {
-          timeout: 10000,
+          timeout: 20000,
         }
       );
 
     // ==========================================================
-    // 13. RESPONSE
+    // 11. RESPONSE
     // ==========================================================
 
     return NextResponse.json(
@@ -1023,9 +1861,14 @@ export async function POST(
         status:
           "Success",
 
+        paymentType,
+
         message:
-          installmentCount ===
-          1
+          paymentType ===
+          "CURRENT"
+            ? "Current installment recorded successfully."
+            : installmentCount ===
+              1
             ? "Missed installment recorded successfully."
             : `${installmentCount} missed installments recorded successfully.`,
 
@@ -1038,7 +1881,9 @@ export async function POST(
           paymentMode:
             "OFFLINE",
 
-          installmentsCleared:
+          paymentType,
+
+          installmentsPaidNow:
             calculations.map(
               (
                 item
@@ -1064,7 +1909,7 @@ export async function POST(
                         item
                           .gramsAdded
                           .toFixed(
-                            4
+                            6
                           )
                       ),
               })
@@ -1073,6 +1918,9 @@ export async function POST(
           installmentCount,
 
           totalAmountPaid,
+
+          paymentSplits:
+            normalizedSplits,
 
           rateUsed:
             rateType ===
@@ -1085,9 +1933,10 @@ export async function POST(
             "CASH"
               ? 0
               : Number(
-                  totalGramsAdded.toFixed(
-                    4
-                  )
+                  totalGramsAdded
+                    .toFixed(
+                      6
+                    )
                 ),
 
           installmentsPaid:
@@ -1102,16 +1951,39 @@ export async function POST(
             result.updated
               .remainingAmount,
 
+          totalPaid:
+            result.updated
+              .totalPaid,
+
           accumulatedGrams:
             Number(
               result.updated
                 .accumulatedGrams
             ),
 
+          wallet: {
+            totalCashValue:
+              Number(
+                result
+                  .updatedCoupon
+                  .totalCashValue
+              ),
+
+            totalWeightGrams:
+              Number(
+                result
+                  .updatedCoupon
+                  .totalWeightGrams
+              ),
+          },
+
           isCompleted:
             result.updated
               .isCompleted,
         },
+
+        payments:
+          result.createdPayments,
 
         data:
           result.updated,
@@ -1126,7 +1998,7 @@ export async function POST(
     error: any
   ) {
     console.error(
-      "[STORE MISSED PAYMENT ERROR]",
+      "[STORE OFFLINE PAYMENT ERROR]",
       error
     );
 
