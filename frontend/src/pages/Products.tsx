@@ -290,6 +290,13 @@ function useColumnsCount(ref: React.RefObject<HTMLDivElement>) {
 // ─────────────────────────────────────────────────────────
 // MAIN COMPONENT
 // ─────────────────────────────────────────────────────────
+function calculateNetWeight(
+  grams: string | number,
+  stoneWeight: string | number | null | undefined
+) {
+  return Math.max(0, (Number(grams) || 0) - (Number(stoneWeight) || 0));
+}
+
 const Products = () => {
   const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
 
@@ -326,7 +333,6 @@ const Products = () => {
     quantity: "1",
     huid: "",
     stoneWeight: "0",
-    netWeight: "0",
     va: "0",
     bodyPart: "",
     category: "",
@@ -416,7 +422,7 @@ const Products = () => {
       "Body Part": p.bodyPart,
       "Grams / Piece Cost": getWeightValue(p),
       "Stone Wt": p.stoneWeight,
-      "Net Weight": p.netWeight,
+      "Net Weight": Number(calculateNetWeight(p.grams, p.stoneWeight).toFixed(3)),
       "VA (%)": p.va,
       "HUID": p.itemCode || "N/A",
       "Quantity": p.quantity,
@@ -448,7 +454,7 @@ const Products = () => {
     const tableRows = fp.map(p => [
       p.sku || "-", p.name.toUpperCase(), p.branchName,
       `${p.metalType} (${p.carats})`, getWeightValue(p), p.stoneWeight,
-      p.netWeight, `${p.va}%`, p.itemCode || "-", p.quantity, p.stoneCost || "0"
+      calculateNetWeight(p.grams, p.stoneWeight).toFixed(3), `${p.va}%`, p.itemCode || "-", p.quantity, p.stoneCost || "0"
     ]);
     autoTable(doc, {
       head: [tableColumn], body: tableRows, startY: 38, theme: 'grid',
@@ -460,12 +466,7 @@ const Products = () => {
     fireToast("Inventory PDF file generated.");
   }, [fireToast]);
 
-  // ── net weight auto-calc ──────────────────────────────
-  useEffect(() => {
-    const g = parseFloat(formData.grams) || 0;
-    const s = parseFloat(formData.stoneWeight) || 0;
-    setFormData(prev => ({ ...prev, netWeight: (g + s).toFixed(3) }));
-  }, [formData.grams, formData.stoneWeight]);
+  const netWeight = calculateNetWeight(formData.grams, formData.stoneWeight).toFixed(3);
 
   // ── data fetching ─────────────────────────────────────
   const fetchBranches = useCallback(async () => {
@@ -638,7 +639,7 @@ const Products = () => {
           grams: parseFloat(formData.grams) || 0,
           quantity: Number(formData.quantity) || 1,
           stoneWeight: parseFloat(formData.stoneWeight) || 0,
-          netWeight: parseFloat(formData.netWeight) || 0,
+          netWeight: Number(netWeight),
           va: parseFloat(formData.va) || 0,
           stoneCost: parseFloat(formData.stoneCost) || 0,
           pieceCost: parseFloat(formData.pieceCost) || 0, // Sending the piece cost
@@ -655,7 +656,7 @@ const Products = () => {
         // Reset form, including the new Piece Cost states
         setFormData({
           name: "", type: "gold", grams: "", carats: "", bodyPart: "",
-          category: "", quantity: "1", huid: "", stoneWeight: "0", netWeight: "0",
+          category: "", quantity: "1", huid: "", stoneWeight: "0",
           va: "0", branchName: branches[0] || "", stoneCost: "0",
           pricingBasis: "grams", pieceCost: "" // <-- Added reset here
         });
@@ -670,7 +671,7 @@ const Products = () => {
       setIsSubmitting(false);
       setIsLoading(false);
     }
-  }, [formData, token, branches, fetchProducts, fireToast]);
+  }, [formData, netWeight, token, branches, fetchProducts, fireToast]);
   // ── filtering (memoised) ──────────────────────────────
   const filteredProducts = useMemo(() => {
     const cleanMatch = (val: any, filterVal: string, secondVal?: any) => {
@@ -865,7 +866,7 @@ const Products = () => {
                         </p>
                       ) : (
                         <p className="text-2xl font-mono font-black text-amber-900 tracking-tighter">
-                          {Number((formData.grams || 0) - (formData.stoneWeight || 0)).toFixed(3)} <span className="text-xs font-serif">g</span>
+                          {netWeight} <span className="text-xs font-serif">g</span>
                         </p>
                       )}
                     </div>

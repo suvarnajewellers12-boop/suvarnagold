@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Navigate } from "react-router-dom";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { AdminSidebar } from "@/components/AdminSidebar";
 import { DashboardSidebar } from "@/components/DashboardSidebar";
 import { LuxuryCard } from "@/components/LuxuryCard";
 import { Input } from "@/components/ui/input";
@@ -49,11 +51,6 @@ import {
 } from "@/components/ui/command";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-
-let customerRegistryCache: {
-  customers: any[] | null;
-  schemes: any[] | null;
-} = { customers: null, schemes: null };
 
 type SchemeRateType = "CASH" | "GOLD_22K" | "GOLD_18K" | "SILVER";
 
@@ -322,8 +319,10 @@ const CustomerSkeleton = () => (
   </div>
 );
 
-const SuperadminCustomerManagement = () => {
-  const { token, isAuthChecking, isAuthenticated } = useAuth();
+export function CustomerManagement({ admin = false }: { admin?: boolean }) {
+  const { token, currentUser, isAuthChecking, isAuthenticated } = useAuth("/login");
+  const Sidebar = admin ? AdminSidebar : DashboardSidebar;
+  const canAccess = isAuthenticated && currentUser?.role === (admin ? "ADMIN" : "SUPER_ADMIN");
 
   const [customers, setCustomers] = useState<any[]>([]);
   const [schemes, setSchemes] = useState<any[]>([]);
@@ -366,13 +365,8 @@ const SuperadminCustomerManagement = () => {
   const [toastMessage, setToastMessage] = useState("");
   const [showToast, setShowToast] = useState(false);
 
-  const fetchData = async (forceRefresh = false) => {
-    if (!forceRefresh && customerRegistryCache.customers && customerRegistryCache.schemes) {
-      setCustomers(customerRegistryCache.customers);
-      setSchemes(customerRegistryCache.schemes);
-      setIsInitialLoading(false);
-      return;
-    }
+  const fetchData = useCallback(async () => {
+    if (!token || !canAccess) return;
 
     setIsInitialLoading(true);
     try {
@@ -395,8 +389,6 @@ const SuperadminCustomerManagement = () => {
         const fetchedCustomers = dataC.customers || [];
         setSchemes(fetchedSchemes);
         setCustomers(fetchedCustomers);
-        customerRegistryCache.schemes = fetchedSchemes;
-        customerRegistryCache.customers = fetchedCustomers;
       } else {
         setToastMessage(dataC?.error || dataS?.error || "Unable to fetch customer registry.");
         setShowToast(true);
@@ -408,12 +400,11 @@ const SuperadminCustomerManagement = () => {
     } finally {
       setIsInitialLoading(false);
     }
-  };
+  }, [canAccess, token]);
 
   useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void fetchData();
+  }, [fetchData]);
 
   const refreshSelectedCustomer = async () => {
     if (!selectedCustomer?.id) return;
@@ -536,7 +527,6 @@ const SuperadminCustomerManagement = () => {
       );
       setShowToast(true);
 
-      customerRegistryCache = { customers: null, schemes: null };
       openOfflinePaymentDialog(updatedEnrollment, "CURRENT");
     } catch (error: any) {
       console.error("Initialize first installment error:", error);
@@ -931,15 +921,8 @@ const SuperadminCustomerManagement = () => {
 
         resetOfflinePaymentDialog();
 
-        customerRegistryCache = {
-          customers: null,
-          schemes: null,
-        };
-
         await refreshSelectedCustomer();
-        await fetchData(
-          true
-        );
+        await fetchData();
       } catch (error) {
         console.error(
           "Offline payment error:",
@@ -1003,8 +986,7 @@ const SuperadminCustomerManagement = () => {
         setIsAssigning(false);
         setAssigningSchemeId("");
         setAssigningInstallmentAmount(1000);
-        customerRegistryCache = { customers: null, schemes: null };
-        await fetchData(true);
+        await fetchData();
         await refreshSelectedCustomer();
       } else {
         setToastMessage(data?.error || "Unable to assign scheme.");
@@ -1057,8 +1039,7 @@ const SuperadminCustomerManagement = () => {
         setForm({ name: "", username: "", password: "", phone: "" });
         setSelectedSchemeId(null);
         setShowForm(false);
-        customerRegistryCache = { customers: null, schemes: null };
-        await fetchData(true);
+        await fetchData();
       } else {
         setToastMessage(data?.error || "Unable to create customer.");
         setShowToast(true);
@@ -1088,16 +1069,16 @@ const SuperadminCustomerManagement = () => {
     );
   }
 
-  if (!isAuthenticated) return null;
+  if (!token || !canAccess) return <Navigate to="/login" replace />;
 
   return (
     <SidebarProvider>
       <div className="min-h-screen flex w-full bg-[#fdfdfc] dark:bg-[#0a0a0a] overflow-hidden">
-        <DashboardSidebar />
+        <Sidebar />
         <main className="flex-1 flex flex-col h-screen w-full overflow-hidden">
           <header className="bg-transparent px-8 py-6 flex justify-between items-center shrink-0 w-full z-10">
             <div>
-              <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gold/60">Superadmin Control</span>
+              <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gold/60">{admin ? "Admin Control" : "Superadmin Control"}</span>
               <h1 className="text-3xl font-serif font-bold tracking-tight text-slate-900">Member Directory</h1>
             </div>
 
@@ -1114,8 +1095,7 @@ const SuperadminCustomerManagement = () => {
 
               <Button
                 onClick={() => {
-                  customerRegistryCache = { customers: null, schemes: null };
-                  fetchData(true);
+                  fetchData();
                 }}
                 variant="outline"
                 size="icon"
@@ -1271,7 +1251,7 @@ const SuperadminCustomerManagement = () => {
                 <Button onClick={() => setIsAssigning(!isAssigning)} variant="outline" className="rounded-full border-gold/20 text-gold text-[10px] h-9 gap-2 font-bold uppercase">
                   {isAssigning ? <X size={14} /> : <UserPlus size={14} />} {isAssigning ? "Cancel" : "Assign Scheme"}
                 </Button>
-                <Button onClick={() => setIsUpdatingPassword(!isUpdatingPassword)} variant="outline" className="rounded-full border-gold/20 text-gold text-[10px] h-9 gap-2 font-bold uppercase">Reset PWD</Button>
+                {!admin && <Button onClick={() => setIsUpdatingPassword(!isUpdatingPassword)} variant="outline" className="rounded-full border-gold/20 text-gold text-[10px] h-9 gap-2 font-bold uppercase">Reset PWD</Button>}
               </div>
             </div>
           </DialogHeader>
@@ -1327,7 +1307,7 @@ const SuperadminCustomerManagement = () => {
             </div>
           )}
 
-          {isUpdatingPassword && (
+          {!admin && isUpdatingPassword && (
             <div className="bg-gold/[0.03] p-8 border-b flex gap-4">
               <Input type="password" placeholder="New Password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} className="h-11 rounded-xl" />
               <Button variant="gold" onClick={handleSaveNewPassword} disabled={isSavingPassword} className="h-11 px-8 font-bold text-[10px] uppercase">UPDATE</Button>
@@ -2040,6 +2020,8 @@ const SuperadminCustomerManagement = () => {
       <SuccessToast message={toastMessage} isVisible={showToast} onClose={() => setShowToast(false)} />
     </SidebarProvider>
   );
-};
+}
 
-export default SuperadminCustomerManagement;
+export default function SuperadminCustomerManagement() {
+  return <CustomerManagement />;
+}

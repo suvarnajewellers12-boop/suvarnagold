@@ -17,7 +17,7 @@ function decodeJwt(token: string): User | null {
   }
 }
 
-export function useAuth() {
+export function useAuth(loginPath = "/auth/login") {
   const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     if (typeof window !== "undefined") {
@@ -33,7 +33,7 @@ export function useAuth() {
     if (!token) {
       setIsAuthenticated(false);
       setIsAuthChecking(false);
-      window.location.href = "/auth/login";
+      window.location.href = loginPath;
       return;
     }
 
@@ -51,7 +51,7 @@ export function useAuth() {
     localStorage.removeItem("token");
     setCurrentUser(null);
     setIsAuthenticated(false);
-    window.location.href = "/auth/login";
+    window.location.href = loginPath;
   };
 
   return {
