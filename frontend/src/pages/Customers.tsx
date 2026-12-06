@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { AdminSidebar } from "@/components/AdminSidebar";
+import { SchemePaymentExports } from "@/components/SchemePaymentExports";
 import { DashboardSidebar } from "@/components/DashboardSidebar";
 import { LuxuryCard } from "@/components/LuxuryCard";
 import { Input } from "@/components/ui/input";
@@ -1076,13 +1077,14 @@ export function CustomerManagement({ admin = false }: { admin?: boolean }) {
       <div className="min-h-screen flex w-full bg-[#fdfdfc] dark:bg-[#0a0a0a] overflow-hidden">
         <Sidebar />
         <main className="flex-1 flex flex-col h-screen w-full overflow-hidden">
-          <header className="bg-transparent px-8 py-6 flex justify-between items-center shrink-0 w-full z-10">
+          <header className="bg-transparent px-8 py-6 flex flex-wrap gap-3 justify-between items-center shrink-0 w-full z-10">
             <div>
               <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gold/60">{admin ? "Admin Control" : "Superadmin Control"}</span>
               <h1 className="text-3xl font-serif font-bold tracking-tight text-slate-900">Member Directory</h1>
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              <SchemePaymentExports admin={admin} token={token} />
               <div className="relative w-48 hidden lg:block mr-2">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
                 <Input
